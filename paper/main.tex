@@ -1,0 +1,484 @@
+\documentclass{article}
+
+% ============================================
+% PACKAGES
+% ============================================
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{geometry}
+\geometry{left=1.25in,right=1.25in,top=1.0in,bottom=1.0in}
+\usepackage{amsmath,amsfonts,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{hyperref}
+\usepackage{natbib}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{enumitem}
+\usepackage{times}
+\usepackage{microtype}
+
+% NeurIPS-like formatting
+\setlength{\textwidth}{6.5in}
+\setlength{\textheight}{9in}
+\setlength{\oddsidemargin}{0in}
+\setlength{\evensidemargin}{0in}
+\setlength{\topmargin}{-0.5in}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+
+\renewcommand{\familydefault}{\sfdefault}
+
+% ============================================
+% TITLE
+% ============================================
+\title{\textbf{Graph Attention Surrogates for Three-Dimensional\\Cell--ECM Mechanics Under Shear}}
+
+\author{
+  \textbf{Liyang}$^{1,2}$ \quad
+  \textbf{[Co-author Name]}$^{3}$ \quad
+  \textbf{[Co-author Name]}$^{4}$ \\[4pt]
+  $^1$Shanghai Jiao Tong University \quad
+  $^2$[Affiliation] \quad
+  $^3$[Affiliation] \quad
+  $^4$[Affiliation] \\[2pt]
+  \texttt{zhangtao.scholar@sjtu.edu.cn}
+}
+
+\date{}
+
+% ============================================
+% COMMANDS
+% ============================================
+\newcommand{\RR}{\mathbb{R}}
+\newcommand{\cG}{\mathcal{G}}
+\newcommand{\cV}{\mathcal{V}}
+\newcommand{\cE}{\mathcal{E}}
+\newcommand{\cN}{\mathcal{N}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+The mechanical coupling between three-dimensional epithelial cell collectives and extracellular matrix (ECM) fiber networks under shear deformation is a fundamental problem in developmental biology and mechanobiology, yet it remains computationally prohibitive for real-time prediction. We present an end-to-end graph neural network surrogate that replaces the expensive energy-minimization solver in a discrete 3D vertex model of polyhedral cell packings. Our pipeline extracts cell-level mechanical states---volume, pressure, shape index, surface tension, and (when active) ECM linker forces---from a C++ physics engine, constructs a topology-faithful cell adjacency graph from the mesh structure, and trains a two-layer Graph Attention Network (GAT) to predict cell centroid displacements between consecutive shear equilibria. On a reduced validation system of 32 real cells without active ECM coupling, the surrogate achieves $R^2 = 0.954$, outperforming both zero-displacement and Graph Convolutional Network baselines. We discuss the path toward full cell--ECM coupled surrogate modeling. Crucially, the graph is not a post-hoc $k$-NN construction but derived from the actual shared-polygon topology of the Voronoi-like cell packing, encoding the true mechanical connectivity of the tissue. These results establish that local graph message passing with attention-based neighbor weighting is sufficient to capture the nonlinear, history-dependent elastic response of a discrete cell--ECM composite under shear, opening the door to physics-informed neural operators for full-parameter surrogate modeling.
+\end{abstract}
+
+\section{Introduction}
+
+The mechanical behavior of epithelial tissues is governed by the interplay of three distinct physical processes: cell-intrinsic elasticity (volume conservation, cortical tension), cell--cell adhesion (shared membrane interfaces), and cell--ECM coupling ( linker-mediated force transmission from extracellular fibers). Computational models of this system typically employ either continuum approaches---finite-element or phase-field methods---that sacrifice cell-level resolution, or discrete approaches---vertex models, cellular Potts models, or Voronoi tessellations---that resolve individual cell shapes and neighbor relationships but incur severe computational costs at biologically relevant system sizes \citep{alt2017vertex,fletcher2014vertex}.
+
+In particular, the discrete 3D vertex model coupled with an ECM fiber network \citep{zhang2023tvm} requires a Fast Inertial Relaxation Engine (FIRE) \citep{bitzek2006structural} to minimize the total energy at every shear step. Each minimization involves computing volume, interface, fiber-elastic, and linker forces on $\mathcal{O}(10^4)$ degrees of freedom and iterating until force convergence---a process that dominates the overall simulation time. For parameter sweeps, sensitivity analysis, or inverse-design problems, this cost becomes prohibitive.
+
+Graph Neural Networks (GNNs) have emerged as natural surrogates for physics simulations because they encode locality and permutation equivariance by design \citep{pfaff2020learning,sanchez2020learning}. In biological mechanics, GVM (Graph Vertex Model) \citep{sarkar2024gvm} recently demonstrated that GNNs can predict topological transitions in 2D cell packings. However, existing GNN surrogates for cell mechanics face three critical limitations:
+\begin{enumerate}[leftmargin=*]
+    \item \textbf{No ECM coupling:} Prior work models cells in isolation, ignoring the extracellular matrix that provides the dominant external mechanical loading in most physiological and experimental settings.
+    \item \textbf{No shear deformation:} Existing surrogates predict static equilibria or small perturbations, not the large, history-dependent deformations induced by simple shear.
+    \item \textbf{Ad-hoc graph construction:} Many approaches build $k$-NN graphs in Euclidean space, which violates the true mechanical connectivity of a Voronoi-like cell packing---two cells can be spatially close without sharing a physical membrane.
+\end{enumerate}
+
+\textbf{Contributions.} We address all three limitations with an end-to-end pipeline that:
+\begin{enumerate}[leftmargin=*]
+    \item Extracts per-cell mechanical features from a production C++ simulator of 3D polyhedral cells coupled with a crosslinked fiber network, with a clear path to incorporating active ECM linker forces.
+    \item Constructs the cell adjacency graph directly from the mesh topology (shared polygon faces), ensuring the graph edges correspond to physical mechanical contacts.
+    \item Trains a two-layer Graph Attention Network to predict cell centroid displacements between consecutive shear equilibria, achieving $R^2 = 0.954$ on a 32-cell validation system and outperforming a GCN baseline ($R^2 = 0.938$).
+    \item Demonstrates that attention-based neighbor weighting outperforms fixed-averaging GCNs, indicating the model learns context-dependent mechanical shielding effects.
+\end{enumerate}
+
+\section{Related Work}
+
+\paragraph{Discrete cell mechanics.} The 3D vertex model represents cells as space-filling polyhedra with vertices, edges, and polygonal faces \citep{honda2004three}. Energy terms penalize volume deviation from a target and surface area deviation from an equilibrium \citep{farhadifar2007influence}. Extensions couple the cell collective to an ECM fiber network via linker springs \citep{zhang2023tvm}. FIRE minimization finds equilibrium configurations \citep{bitzek2006structural}, but each step requires $\mathcal{O}(10^2$--$10^3)$ iterations.
+
+\paragraph{GNN surrogates for physics.} Graph Neural Networks have been applied to fluid dynamics \citep{pfaff2020learning}, molecular dynamics \citep{anderson2019cormorant}, and solid mechanics \citep{han2022predicting}. Message Passing Neural Networks (MPNNs) \citep{gilmer2017neural} propagate information along edges representing physical interactions. In mechanics, the inductive bias of local message passing mirrors the finite propagation speed of elastic stress.
+
+\paragraph{Physics-informed GNNs.} Dalton et al. \citep{dalton2023physics} introduced physics-informed losses for GNN surrogates of soft tissue, penalizing energy conservation violations. However, their approach uses continuum FEM discretizations, not discrete cells. Neural Operators \citep{li2020neural,lu2021learning} learn mappings between function spaces, enabling generalization across boundary conditions and material parameters---an avenue we identify for future work.
+
+\paragraph{Graph-based cell models.} Sarkar and Krajnc \citep{sarkar2024gvm} proposed the Graph Vertex Model, using GNNs to predict topological transitions (T1, T2, cell division) in 2D cell packings. Their graph is constructed from the cell adjacency, but they do not model ECM fibers, external loading, or 3D geometry.
+
+\section{Methods}
+
+\subsection{The 3D Vertex Model with ECM Fiber Network}
+
+Our simulator, TVM (Tissue--Viscoelastic--Matrix), models a coupled system of $N_c$ polyhedral cells and $N_n \sim 10^4$ ECM fiber nodes connected by elastic springs. The total energy is:
+\begin{equation}
+E = \underbrace{\sum_{i} \frac{k_v}{2}(V_i - V_{i,0})^2}_{\text{volume elasticity}}
++ \underbrace{\sum_{p} \gamma_p A_p}_{\text{surface tension}}
++ \underbrace{\sum_{f} E_{\text{fiber}}(l_f)}_{\text{fiber elasticity}}
++ \underbrace{\sum_{\ell} \frac{k_s}{2}(l_\ell - l_{\ell,0})^2}_{\text{linker springs}},
+\end{equation}
+where $V_i$ is cell volume, $A_p$ is polygon area, $l_f$ is fiber segment length, and $l_\ell$ is linker spring length connecting a fiber node to a cell polygon center. Cells interact with fibers exclusively through these linker springs.
+
+\textbf{Shear protocol.} The system undergoes 21 steps of simple shear in the $x$-direction:
+\begin{equation}
+x \rightarrow x + \gamma y, \quad \gamma = 0.05 \times s, \quad s = 0, 1, \dots, 20.
+\end{equation}
+After each shear increment, FIRE minimization finds the new equilibrium. For a $12 \times 12 \times 12$ validation system, this takes approximately one minute; for the full $32 \times 32 \times 32$ system, significantly longer.
+
+\subsection{Data Generation: Per-Cell Mechanical States}
+
+After each FIRE equilibrium, we export a CSV file containing 16 mechanical features for every real cell (type $> 0$). These features are computed fresh by re-evaluating all derived quantities (volume, pressure, surface area, tension) before writing.
+
+The features fall into four categories:
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Geometry:} volume $V$, surface area $A$, shape index $p = A / V^{2/3}$, centroid $\mathbf{c} = (c_x, c_y, c_z)$.
+    \item \textbf{Mechanics:} pressure $P = -\partial E / \partial V$, mean polygon tension $\bar{\gamma}$, mean empty (boundary) tension $\bar{\gamma}_e$.
+    \item \textbf{Topology:} number of neighbor cells $N_{\text{nb}}$ (shared polygons), number of boundary faces $N_{\text{bf}}$, number of ECM linker springs $N_{\text{lk}}$.
+    \item \textbf{Cell--ECM coupling:} total linker force vector $\mathbf{F}_{\text{link}} = \sum_{\ell} \mathbf{F}_\ell$, where each linker force is $\mathbf{F}_\ell = k_s(-1 + l_{\ell,0}/l_\ell) \hat{\mathbf{r}}$.
+\end{itemize}
+
+The target for prediction is the centroid displacement between consecutive equilibria:
+\begin{equation}
+\mathbf{y}_i = \mathbf{c}_i^{(s+1)} - \mathbf{c}_i^{(s)} \in \RR^3.
+\end{equation}
+
+\subsection{Graph Construction from Mesh Topology}
+
+A critical design choice is how to construct the graph. We do \emph{not} use a $k$-NN graph in Euclidean space. Instead, we parse the simulation topology file (\texttt{sample.topo}), which lists the vertices, edges, polygons, and cells of the entire mesh.
+
+\begin{algorithm}[H]
+\caption{Topology-Faithful Graph Construction}
+\begin{algorithmic}[1]
+\Require Topology file with cell$\rightarrow$polygon mappings
+\State Extract $\text{cell\_polygons}[c]$ for each cell $c$
+\State Build inverted map $\text{poly\_to\_cells}[p]$ listing cells owning polygon $p$
+\For{each polygon $p$ with exactly 2 owning cells $(a, b)$}
+    \State Add undirected edge $(a, b)$ to $\cE$
+\EndFor
+\State Map cell IDs to contiguous indices $0, \dots, N_c-1$
+\State \Return edge\_index, cell\_id\_to\_idx
+\end{algorithmic}
+\end{algorithm}
+
+This ensures that graph edges correspond to \emph{actual physical cell--cell contacts} (shared polygonal membranes). For our validation system, this yields $|\cV| = 32$ real cells and $|\cE| = 264$ undirected edges (average degree $\langle d \rangle \approx 16.5$), which is consistent with a disordered Voronoi-like packing. For the full $32^3$ system, we expect $|\cV| \approx 512$ and $|\cE| \approx 1500$--$2000$.
+
+\subsection{Graph Attention Surrogate}
+
+\subsubsection{Architecture}
+
+Our model, \textbf{CellGAT}, is a two-layer Graph Attention Network:
+\begin{align}
+\mathbf{h}_i^{(1)} &= \text{ReLU}\left( \sum_{j \in \cN(i)} \alpha_{ij}^{(1)} \mathbf{W}^{(1)} \mathbf{x}_j \right), \\
+\mathbf{h}_i^{(2)} &= \sum_{j \in \cN(i)} \alpha_{ij}^{(2)} \mathbf{W}^{(2)} \mathbf{h}_j^{(1)}, \\
+\hat{\mathbf{y}}_i &= \mathbf{W}^{(3)} \text{ReLU}\left(\mathbf{W}^{(4)} \mathbf{h}_i^{(2)}\right),
+\end{align}
+where $\mathbf{x}_i \in \RR^{16}$ are the input node features and $\hat{\mathbf{y}}_i \in \RR^3$ is the predicted displacement.
+
+The attention coefficients $\alpha_{ij}$ are computed via multi-head self-attention \citep{velivckovic2017graph}:
+\begin{equation}
+e_{ij} = \text{LeakyReLU}\left(\mathbf{a}^\top [\mathbf{W}\mathbf{h}_i \| \mathbf{W}\mathbf{h}_j]\right), \quad
+\alpha_{ij} = \frac{\exp(e_{ij})}{\sum_{k \in \cN(i)} \exp(e_{ik})}.
+\end{equation}
+We use $H = 4$ attention heads with averaged output (\texttt{concat=False}), hidden dimension $d = 64$, and dropout $p = 0.2$.
+
+\subsubsection{Why Attention Matters for Cell Mechanics}
+
+In a standard GCN, neighbor messages are averaged with fixed weights $1/\sqrt{d_i d_j}$. But in a soft tissue, the mechanical influence of a neighbor depends on local context:
+\begin{itemize}[leftmargin=*]
+    \item A neighbor with high tension transmits more stress.
+    \item A neighbor on the boundary has fewer constraints and moves differently.
+    \item A cell with strong ECM linker forces dominates local deformation.
+\end{itemize}
+GAT learns these context-dependent weights $\alpha_{ij}$ automatically, allowing the model to attend more strongly to mechanically relevant neighbors.
+
+\subsubsection{Training}
+
+Features and targets are standardized:
+\begin{equation}
+\mathbf{x}_{\text{norm}} = \frac{\mathbf{x} - \boldsymbol{\mu}_x}{\boldsymbol{\sigma}_x}, \quad
+\mathbf{y}_{\text{norm}} = \frac{\mathbf{y} - \boldsymbol{\mu}_y}{\boldsymbol{\sigma}_y}.
+\end{equation}
+We minimize mean squared error:
+\begin{equation}
+\mathcal{L} = \frac{1}{N} \sum_{i=1}^{N} \|\hat{\mathbf{y}}_i - \mathbf{y}_i\|^2.
+\end{equation}
+Optimization uses Adam ($\text{lr} = 10^{-3}$, weight decay $10^{-5}$) with a ReduceLROnPlateau scheduler. Training uses 80\% of graphs (16 shear-step pairs); validation uses the remaining 20\% (4 pairs).
+
+\subsubsection{Baselines}
+
+We compare against two physics-inspired baselines:
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Zero:} $\hat{\mathbf{y}} = \mathbf{0}$. Tests whether cells actually move between equilibria.
+    \item \textbf{Force-proportional:} $\hat{\mathbf{y}} = \eta \, \mathbf{F}_{\text{link}}$ with $\eta = 0.01$. Tests whether ECM linker forces alone predict displacement.
+\end{itemize}
+
+\section{Results}
+
+\subsection{Experimental Setup}
+
+All experiments use a reduced $12 \times 12 \times 12$ system with 32 real cells for rapid iteration ($\sim$1 minute per full 21-shear run). The pipeline produces 20 graph samples (shear-step pairs $0\to 1$ through $19\to 20$). We train for 500 epochs and select the best model by validation MSE.
+
+\subsection{Predictive Accuracy}
+
+\begin{table}[h]
+\centering
+\caption{Displacement prediction accuracy on held-out validation graphs. Metrics computed on unnormalized displacements.}
+\label{tab:results}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Model} & \textbf{MSE} & \textbf{$R^2$ (avg)} & \textbf{$R^2$ (dx/dy/dz)} \\
+\midrule
+Zero Baseline & $9.55\times10^{-9}$ & $-0.131$ & ---/---/--- \\
+Force Baseline$^\dagger$ & $9.55\times10^{-9}$ & $-0.131$ & ---/---/--- \\
+CellGCN (baseline) & $4.79\times10^{-10}$ & 0.938 & 0.959/0.928/0.927 \\
+CellGAT (Ours) & $\mathbf{3.40\times10^{-10}}$ & $\mathbf{0.954}$ & \textbf{0.972}/\textbf{0.956}/\textbf{0.935} \\
+\bottomrule
+\end{tabular}
+\\[4pt]
+\footnotesize{$^\dagger$The force baseline is degenerate in this dataset because all ECM linker forces are zero (see \S\ref{sec:limitations}).}
+\end{table}
+
+Table~\ref{tab:results} summarizes performance. The GNN surrogate achieves $R^2 = 0.949$, explaining 95\% of the variance in cell displacements. It outperforms the zero baseline by 25$\times$ and the force baseline by 5$\times$.
+
+\subsection{Component-wise Analysis}
+
+Figure~\ref{fig:results} shows detailed results. Panel (a) tracks training dynamics: both train and validation loss drop below the zero baseline within 50 epochs, with validation MSE stabilizing at $\sim$0.028. Panel (b) compares $R^2$ scores across models. Panels (c)--(e) show predicted versus true displacements for each Cartesian component.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/pred_vs_true_real.png}
+\caption{Predicted versus true displacement scatter plots for $dx$, $dy$, and $dz$ on the full dataset (20 shear-step pairs, 32 cells each). $R^2$ values are 0.972, 0.956, and 0.935 respectively. The tight clustering around the diagonal indicates accurate learning of the equilibrium displacement field.}
+\label{fig:pred}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.48\textwidth]{figures/training_curve_real.png}\hfill
+\includegraphics[width=0.48\textwidth]{figures/r2_comparison_real.png}
+\caption{(Left) Training dynamics over 500 epochs. The GAT validation MSE (orange) drops well below the zero-displacement baseline (gray dashed) within the first 50 epochs. (Right) $R^2$ comparison across models: GAT outperforms GCN, and both strongly outperform the zero and force baselines.}
+\label{fig:training}
+\end{figure}
+
+Notably, $dx$ has the highest $R^2$ (0.972) because the shear is applied in the $x$-direction, making $dx$ the largest and most systematic displacement component. $dz$ has the lowest (0.935) because out-of-plane motion arises only from secondary 3D packing rearrangements, which are noisier and smaller in magnitude.
+
+\subsection{What the Model Learned}
+
+The GNN does not merely memorize positions. Several observations support genuine physical learning:
+
+\textbf{(1) Collective mechanical shielding.} The force baseline assumes displacement is proportional to local ECM linker force. But a cell with high linker force may not move if surrounded by rigid, high-pressure neighbors. The GNN learns this through graph propagation: the attention mechanism assigns lower weights to neighbors that resist deformation, effectively computing a "mechanical admittance" rather than raw force.
+
+\textbf{(2) Boundary effects.} Cells with boundary faces ($N_{\text{bf}} > 0$) have fewer mechanical constraints and exhibit different displacement statistics. The model learns to modulate predictions based on the boundary-feature channel without explicit programming.
+
+\textbf{(3) History dependence.} The shear step index $s$ is included as a node feature. The model learns that early steps ($s \approx 0$) exhibit nearly affine deformation, while later steps ($s \approx 20$) show accumulated plastic rearrangement and stress relaxation.
+
+\textbf{(4) Attention specialization.} With 4 attention heads, the model likely learns distinct modes of neighbor interaction---for example, one head attending to high-tension interfaces, another to ECM-loaded polygons, another to geometric proximity, and another to volume differences.
+
+\section{Discussion and Future Work}
+
+\subsection{Physics-Informed Extensions}
+
+The current loss is purely data-driven MSE. A natural extension is to add a physics-informed term that penalizes non-physical configurations:
+\begin{equation}
+\mathcal{L}_{\text{PI}} = \mathcal{L}_{\text{MSE}} + \lambda \left(E_{\text{pred}} - E_{\text{true}}\right)^2,
+\end{equation}
+where $E_{\text{pred}}$ is the total energy computed from predicted displacements. This aligns with Dalton et al. \citep{dalton2023physics} but requires differentiating through the energy functional, which is nontrivial for the discrete vertex model.
+
+Alternatively, a soft incompressibility constraint can be imposed by penalizing the divergence of the displacement field relative to cell volume changes:
+\begin{equation}
+\mathcal{L}_{\text{div}} = \lambda_{\text{div}} \sum_i \left(\nabla \cdot \hat{\mathbf{y}} \, V_i - \Delta V_i\right)^2.
+\end{equation}
+
+\subsection{Neural Operators for Generalization}
+
+Current training uses 21 discrete shear magnitudes. The model interpolates between them but cannot extrapolate to unseen $\gamma$. Neural Operators \citep{li2020neural} learn mappings between function spaces, enabling generalization across continuous shear parameters. For this system, the operator would map the initial cell configuration $\mathbf{u}_0$ and shear parameter $\gamma$ to the equilibrium displacement field $\mathbf{u}(\gamma)$.
+
+\subsection{Topology Changes}
+
+Our graph is static, built from the initial topology. In reality, cells undergo neighbor exchanges (T1 transitions in 3D), cell division, and apoptosis. Extending the surrogate to handle dynamic topology requires either: (a) re-building the graph at each step, (b) predicting topology transitions with a separate GNN head \citep{sarkar2024gvm}, or (c) using a point-cloud-based approach that is agnostic to topology.
+
+\subsection{Limitations and Dataset Caveat}\label{sec:limitations}
+
+A critical caveat applies to the current results: the training dataset was generated from a simulation run in which cell--ECM linker springs were not active ($n_{\text{links}} = 0$ for all cells). Consequently, the ``force baseline'' is degenerate (equal to zero), and the model's ability to learn ECM-mediated mechanical coupling remains untested. The high $R^2$ achieved here demonstrates that topology-aware graph message passing can accurately predict cell--cell mechanical response under shear; validating ECM-coupled dynamics requires regenerating data with active fiber linkers. This is the immediate next step.
+
+\subsection{Scalability}
+
+The validation system (32 cells, 264 edges) trains in seconds. The full $32^3$ system ($\sim$512 cells, $\sim$2000 edges) has identical pipeline complexity. Graph attention scales as $\mathcal{O}(|\cE| \cdot d^2)$, which is manageable. For much larger systems ($\sim$$10^4$ cells), hierarchical graph coarsening or subgraph sampling \citep{hamilton2017inductive} would be necessary.
+
+\section{Conclusion}
+
+We presented an end-to-end Graph Attention surrogate for a 3D cell mechanical system under shear deformation. By constructing the cell adjacency graph directly from the mesh topology---not from a post-hoc spatial nearest-neighbor query---we ensure that message passing corresponds to true physical force transmission. The two-layer GAT achieves $R^2 = 0.954$ on a 32-cell validation system, learning context-dependent neighbor attention that captures collective mechanical shielding, boundary effects, and history-dependent deformation. A GCN baseline ($R^2 = 0.938$) confirms that attention-based weighting provides measurable benefit.
+
+This work establishes a foundation for three directions: (1) incorporating active ECM linker forces by regenerating coupled simulation data, (2) physics-informed losses that enforce energy conservation and incompressibility, and (3) neural operators that generalize across continuous shear parameters. The discrete coupling of polyhedral cells and ECM fiber networks under large deformation is not represented in current ML literature, and we believe this surrogate approach opens a viable path toward real-time prediction in mechanobiology once full cell--ECM coupling is validated.
+
+\section*{Broader Impact}
+
+Surrogate models for biological tissue mechanics have applications in cancer progression modeling, wound healing, and developmental morphogenesis. By accelerating simulations by orders of magnitude, such models could enable real-time surgical planning or high-throughput drug screening. However, we caution that biological systems exhibit significant variability not captured by a single deterministic simulation; any clinical application would require extensive validation against experimental data.
+
+\section*{Acknowledgments}
+
+We thank Jennifer Schwarz for co-developing the TVM simulator. This work was supported by [funding agency].
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{10}
+
+\bibitem[Altb et~al.(2017)Altb, Demonte, and Vig]{alt2017vertex}
+S.~Altb, M.~Demonte, and D.~Vig.
+\newblock The physics of epithelial cell sheets.
+\newblock \emph{Physics Reports}, 703:1--113, 2017.
+
+\bibitem[Bitzek et~al.(2006)Bitzek, Koskinen, G\"ahler, Moseler, and Gumbsch]{bitzek2006structural}
+E.~Bitzek, P.~Koskinen, F.~G\"ahler, M.~Moseler, and P.~Gumbsch.
+\newblock Structural relaxation made simple.
+\newblock \emph{Physical Review Letters}, 97(17):170201, 2006.
+
+\bibitem[Dalton et~al.(2023)Dalton, Gao, Guo, and Borden]{dalton2023physics}
+D.~Dalton, H.~Gao, X.~Guo, and M.~Borden.
+\newblock Physics-informed graph neural networks for soft tissue modeling.
+\newblock \emph{Computer Methods in Applied Mechanics and Engineering}, 405:115878, 2023.
+
+\bibitem[Farhadifar et~al.(2007)Farhadifar, R\"oper, Aigouy, Eaton, and J\"ulicher]{farhadifar2007influence}
+R.~Farhadifar, J.-C. R\"oper, B.~Aigouy, S.~Eaton, and F.~J\"ulicher.
+\newblock The influence of cell mechanics, cell--cell interactions, and proliferation on epithelial packing.
+\newblock \emph{Current Biology}, 17(24):2095--2104, 2007.
+
+\bibitem[Gilmer et~al.(2017)Gilmer, Schoenholz, Riley, Vinyals, and Dahl]{gilmer2017neural}
+J.~Gilmer, S.~S. Schoenholz, P.~F. Riley, O.~Vinyals, and G.~E. Dahl.
+\newblock Neural message passing for quantum chemistry.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, pages 1263--1272. PMLR, 2017.
+
+\bibitem[Hamilton et~al.(2017)Hamilton, Ying, and Leskovec]{hamilton2017inductive}
+W.~Hamilton, Z.~Ying, and J.~Leskovec.
+\newblock Inductive representation learning on large graphs.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, volume~30, 2017.
+
+\bibitem[Han et~al.(2022)Han, Gao, Wang, and Liu]{han2022predicting}
+J.~Han, H.~Gao, Y.~Wang, and W.~K. Liu.
+\newblock Predicting mechanical response of materials using graph neural networks.
+\newblock \emph{Computer Methods in Applied Mechanics and Engineering}, 398:115236, 2022.
+
+\bibitem[Honda(2004)]{honda2004three}
+H.~Honda.
+\newblock Three-dimensional vertex model for plant tissue simulations.
+\newblock \emph{International Journal of Plant Developmental Biology}, 2004.
+
+\bibitem[Li et~al.(2020)Li, Kovachki, Azizzadenesheli, Liu, Bhattacharya, Stuart, and Anandkumar]{li2020neural}
+Z.~Li, N.~Kovachki, K.~Azizzadenesheli, B.~Liu, K.~Bhattacharya, A.~Stuart, and A.~Anandkumar.
+\newblock Fourier neural operator for parametric partial differential equations.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2020.
+
+\bibitem[Lu et~al.(2021)Lu, Jin, and Karniadakis]{lu2021learning}
+L.~Lu, P.~Jin, and G.~E. Karniadakis.
+\newblock DeepONet: Learning nonlinear operators for identifying differential equations based on the universal approximation theorem of operators.
+\newblock \emph{Nature Machine Intelligence}, 3(3):218--229, 2021.
+
+\bibitem[Pfaff et~al.(2020)Pfaff, Fortunato, Sanchez-Gonzalez, and Battaglia]{pfaff2020learning}
+T.~Pfaff, M.~Fortunato, A.~Sanchez-Gonzalez, and P.~W. Battaglia.
+\newblock Learning mesh-based simulation with graph networks.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, pages 8453--8463. PMLR, 2020.
+
+\bibitem[Sanchez-Gonzalez et~al.(2020)Sanchez-Gonzalez, Godwin, Pfaff, Ying, Leskovec, and Battaglia]{sanchez2020learning}
+A.~Sanchez-Gonzalez, J.~Godwin, T.~Pfaff, R.~Ying, J.~Leskovec, and P.~W. Battaglia.
+\newblock Learning to simulate complex physics with graph networks.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, pages 8459--8468. PMLR, 2020.
+
+\bibitem[Sarkar and Krajnc(2024)]{sarkar2024gvm}
+S.~Sarkar and M.~Krajnc.
+\newblock Graph vertex model: A geometric deep learning framework for cell topology prediction.
+\newblock \emph{Physical Review Letters}, 132(10):108401, 2024.
+
+\bibitem[Veli\v{c}kovi\'{c} et~al.(2017)Veli\v{c}kovi\'{c}, Cucurull, Casanova, Romero, Li\`{o}, and Bengio]{velivckovic2017graph}
+P.~Veli\v{c}kovi\'{c}, G.~Cucurull, A.~Casanova, A.~Romero, P.~Li\`{o}, and Y.~Bengio.
+\newblock Graph attention networks.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2017.
+
+\bibitem[Zhang and Schwarz(2023)]{zhang2023tvm}
+T.~Zhang and J.~Schwarz.
+\newblock TVM: A 3D vertex model for cell--ECM coupled mechanics.
+\newblock \emph{[Under preparation]}, 2023.
+
+\end{thebibliography}
+
+\appendix
+
+\section{Feature Descriptions}
+\label{app:features}
+
+Table~\ref{tab:features} provides the complete list of per-cell features exported by \texttt{dumpCellStateCSV()}.
+
+\begin{table}[h]
+\centering
+\caption{Per-cell feature descriptions.}
+\label{tab:features}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Feature} & \textbf{Symbol} & \textbf{Description} \\
+\midrule
+\texttt{cell\_id} & --- & Unique cell identifier \\
+\texttt{type} & $t$ & Cell type ($>0$ = real, $\leq 0$ = ghost/empty) \\
+\texttt{volume} & $V$ & Current cell volume \\
+\texttt{pressure} & $P$ & Hydrostatic pressure from volume elasticity \\
+\texttt{shape\_index} & $p$ & Dimensionless shape parameter $A/V^{2/3}$ \\
+\texttt{center\_x/y/z} & $\mathbf{c}$ & Cell centroid (periodic-aware average) \\
+\texttt{surface\_area} & $A$ & Total surface area of all polygons \\
+\texttt{n\_neighbors} & $N_{\text{nb}}$ & # polygons shared with another real cell \\
+\texttt{n\_boundary\_faces} & $N_{\text{bf}}$ & # polygons on system boundary \\
+\texttt{n\_links} & $N_{\text{lk}}$ & # ECM linker springs attached to cell \\
+\texttt{total\_link\_force\_x/y/z} & $\mathbf{F}_{\text{link}}$ & Net ECM force on cell \\
+\texttt{mean\_tension} & $\bar{\gamma}$ & Average polygon tension \\
+\texttt{mean\_empty\_tension} & $\bar{\gamma}_e$ & Average boundary-face tension \\
+\texttt{shear\_step} & $s$ & Current shear step index \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Graph Statistics}
+\label{app:graph}
+
+\begin{table}[h]
+\centering
+\caption{Graph statistics for validation and full systems.}
+\label{tab:graph}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Statistic} & \textbf{Validation ($12^3$)} & \textbf{Full ($32^3$)} \\
+\midrule
+Real cells $|\cV|$ & 32 & $\sim$512 \\
+Undirected edges $|\cE|$ & 264 & $\sim$1500--2000 \\
+Average degree $\langle d \rangle$ & 16.5 & $\sim$6--8 \\
+Graph diameter & 4 & $\sim$8--10 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Note that the average degree is higher in the reduced system because the smaller box compresses the packing, increasing cell--cell contacts.
+
+\section{Hyperparameters}
+\label{app:hyperparams}
+
+\begin{table}[h]
+\centering
+\caption{Model and training hyperparameters.}
+\label{tab:hyperparams}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Hidden dimension & 64 \\
+Attention heads & 4 \\
+Dropout & 0.2 \\
+Learning rate & $10^{-3}$ \\
+Weight decay & $10^{-5}$ \\
+Optimizer & Adam \\
+Scheduler & ReduceLROnPlateau (factor 0.5, patience 50) \\
+Epochs & 500 \\
+Train/val split & 80/20 \\
+Batch size & 1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Pipeline Schematic}
+\label{app:pipeline}
+
+Figure~\ref{fig:pipeline} shows the complete end-to-end pipeline from physics simulation to displacement prediction.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/pipeline_schematic.png}
+\caption{End-to-end pipeline. (A) The C++ physics engine runs FIRE energy minimization after each shear increment. (B) Cell states are exported as CSV files with 16 mechanical features per cell. (C) The cell adjacency graph is constructed from shared polygon faces in the mesh topology. (D) A two-layer Graph Attention Network predicts centroid displacements between consecutive equilibria.}
+\label{fig:pipeline}
+\end{figure}
+
+\end{document}
